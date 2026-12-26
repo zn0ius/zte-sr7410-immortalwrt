@@ -1,0 +1,12 @@
+#!/bin/sh
+# Custom UCI defaults executed once on first boot after flashing.
+# Keeps OYang66/zte-sr7410-openwrt hardware optimizations untouched
+# (NPU/WOE offload, 33dBm Wi-Fi, 1.0 GHz safe default, Web U-Boot fence).
+#
+# Example customizations (uncomment only if you want them baked into B-root):
+# uci -q set system.@system[0].hostname='SR7410'
+# uci -q set system.@system[0].zonename='Asia/Shanghai'
+# uci -q set system.@system[0].timezone='CST-8'
+# uci -q commit system
+
+exit 0

@@ -1,0 +1,15 @@
+# Build artifacts & caches
+openwrt/
+work/
+out/
+dist/
+*.bin
+*.apk
+*.ipk
+*.tar.gz
+*.sha256
+MANIFEST-*.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

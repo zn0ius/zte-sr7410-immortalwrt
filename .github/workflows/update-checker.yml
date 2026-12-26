@@ -1,0 +1,57 @@
+# Checks OYang66/zte-sr7410-openwrt latest release tag and ImmortalWrt 25.12
+# commit hash, triggering openwrt-builder.yml via repository_dispatch.
+
+name: Update Checker
+
+on:
+  workflow_dispatch:
+#  schedule:
+#    - cron: 0 */18 * * *
+
+env:
+  UPSTREAM_REPO: OYang66/zte-sr7410-openwrt
+  IMMORTALWRT_URL: https://github.com/immortalwrt/immortalwrt
+  IMMORTALWRT_BRANCH: openwrt-25.12
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+    - name: Compute upstream fingerprint
+      id: fingerprint
+      run: |
+        UPSTREAM_TAG=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | jq -r '.tag_name')
+        SRC_HASH=$(git ls-remote "$IMMORTALWRT_URL" "refs/heads/${IMMORTALWRT_BRANCH}" | awk '{print $1}')
+        KEY="${UPSTREAM_TAG}_${SRC_HASH}"
+        echo "key=$KEY" >> "$GITHUB_OUTPUT"
+        echo "Upstream tag: $UPSTREAM_TAG | ImmortalWrt hash: $SRC_HASH"
+
+    - name: Compare cached fingerprint
+      id: cacheHash
+      uses: actions/cache@v4
+      with:
+        path: .sr7410-upstream-fingerprint
+        key: sr7410_${{ steps.fingerprint.outputs.key }}
+
+    - name: Save new fingerprint
+      if: steps.cacheHash.outputs.cache-hit != 'true'
+      run: echo "${{ steps.fingerprint.outputs.key }}" > .sr7410-upstream-fingerprint
+
+    - name: Trigger build
+      if: steps.cacheHash.outputs.cache-hit != 'true'
+      uses: peter-evans/repository-dispatch@v3
+      with:
+        token: ${{ github.token }}
+        event-type: Source Code Update
+
+    - name: Delete old workflow runs
+      uses: Mattraks/delete-workflow-runs@v2
+      with:
+        retain_days: 0
+        keep_minimum_runs: 2

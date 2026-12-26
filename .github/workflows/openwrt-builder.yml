@@ -1,0 +1,246 @@
+# Reference: https://github.com/slippersheepig/GL-MT6000-immortalwrt
+# Base firmware: https://github.com/OYang66/zte-sr7410-openwrt
+#
+# Dual-artifact builder for ZTE SR7410 (BE7200 Pro+ / ZX279133):
+#   1) SR7410-WEB-{6B3,7B4}-*-CUSTOM.bin (repacked from latest OYang66 release,
+#      strictly capped at B-root 0x3540000 = 53.25 MiB)
+#   2) SR7410-EXTROOT-PLUGINS-*.tar.gz (full userspace plugin set matching
+#      slippersheepig/GL-MT6000-immortalwrt for USB 3.0 Extroot installation)
+
+name: SR7410 ImmortalWrt Builder
+
+on:
+  repository_dispatch:
+    types: [Source Code Update]
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "OYang66/zte-sr7410-openwrt release tag (leave empty or 'latest' for latest)"
+        required: false
+        default: "latest"
+        type: string
+      bake_light_overlay:
+        description: "Repack 6B3/7B4 Web images with files/ overlay (strict 53.25 MiB cap)"
+        required: false
+        default: true
+        type: boolean
+      build_extroot_plugins:
+        description: "Build full GL-MT6000 plugin set (.apk) for USB Extroot"
+        required: false
+        default: true
+        type: boolean
+      upload_release:
+        description: "Publish artifacts to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  UPSTREAM_REPO: OYang66/zte-sr7410-openwrt
+  IMMORTALWRT_URL: https://github.com/immortalwrt/immortalwrt
+  IMMORTALWRT_BRANCH: openwrt-25.12
+  CONFIG_FILE: .config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  TZ: Asia/Shanghai
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sr7410-builder-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Prepare base tools
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends curl jq python3 squashfs-tools
+        sudo timedatectl set-timezone "$TZ"
+        mkdir -p "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/work/upstream"
+
+    - name: Fetch and verify latest OYang66 SR7410 release
+      id: upstream
+      env:
+        REQUESTED_TAG: ${{ inputs.upstream_tag || 'latest' }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ "$REQUESTED_TAG" = "latest" ] || [ -z "$REQUESTED_TAG" ]; then
+          API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest"
+        else
+          API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${REQUESTED_TAG}"
+        fi
+        curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL" -o work/upstream/release.json
+        TAG=$(jq -r '.tag_name' work/upstream/release.json)
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        echo "UPSTREAM_TAG=$TAG" >> "$GITHUB_ENV"
+        echo "Resolved upstream release: $TAG"
+
+        jq -r '.assets[] | select(.name | test("^(SR7410-WEB-(6B3|7B4)-.*\\.bin|MANIFEST-.*\\.json|SR7410-SSH-Flasher\\.exe)$")) | "\(.name)\t\(.browser_download_url)\t\(.digest // "")"' work/upstream/release.json > work/upstream/assets.tsv
+        test -s work/upstream/assets.tsv
+        while IFS=$'\t' read -r name url digest; do
+          echo "Downloading $name ..."
+          curl -fsSL -L --retry 3 -o "work/upstream/$name" "$url"
+          if [[ "$digest" == sha256:* ]]; then
+            expected="${digest#sha256:}"
+            actual=$(sha256sum "work/upstream/$name" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+              echo "SHA256 mismatch for $name: expected $expected, got $actual" >&2
+              exit 1
+            fi
+            echo "SHA256 verified: $name ($actual)"
+          fi
+        done < work/upstream/assets.tsv
+
+        WEB6=$(ls work/upstream/SR7410-WEB-6B3-*.bin | head -n1)
+        WEB7=$(ls work/upstream/SR7410-WEB-7B4-*.bin | head -n1)
+        echo "web6=$WEB6" >> "$GITHUB_OUTPUT"
+        echo "web7=$WEB7" >> "$GITHUB_OUTPUT"
+        python3 scripts/repack_sr7410_web.py verify "$WEB6" --profile 6B3
+        python3 scripts/repack_sr7410_web.py verify "$WEB7" --profile 7B4
+
+    - name: Repack 6B3 and 7B4 Web images with overlay
+      if: inputs.bake_light_overlay != false
+      run: |
+        TAG="${UPSTREAM_TAG}"
+        for prof in 6B3 7B4; do
+          SRC=$(ls work/upstream/SR7410-WEB-${prof}-*.bin | head -n1)
+          DST="out/SR7410-WEB-${prof}-${TAG}-CUSTOM.bin"
+          echo "Repacking $prof -> $DST"
+          python3 scripts/repack_sr7410_web.py repack \
+            --input "$SRC" \
+            --output "$DST" \
+            --work-dir "work/repack-${prof}" \
+            --profile "$prof" \
+            --overlay-dir "files" \
+            --manifest "out/manifest-${prof}-${TAG}.json"
+        done
+        cp -f work/upstream/SR7410-SSH-Flasher.exe out/ 2>/dev/null || true
+
+    - name: Copy unmodified upstream Web images when overlay baking is disabled
+      if: inputs.bake_light_overlay == false
+      run: |
+        cp -f work/upstream/SR7410-WEB-*.bin out/
+        cp -f work/upstream/SR7410-SSH-Flasher.exe out/ 2>/dev/null || true
+
+    - name: Initialize ImmortalWrt build environment (Extroot plugin bundle)
+      if: inputs.build_extroot_plugins != false
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo update-alternatives --set sudo /usr/bin/sudo.ws || true
+        sudo find /etc/apt/sources.list.d/ -type f ! -name 'ubuntu.sources' -delete
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+        sudo bash -c 'bash <(curl -fsSL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+        sudo mkdir -p /workdir
+        sudo chown "$USER:$GROUPS" /workdir
+
+    - name: Clone ImmortalWrt 25.12 source
+      if: inputs.build_extroot_plugins != false
+      working-directory: /workdir
+      run: |
+        df -hT "$PWD"
+        git clone --depth 1 "$IMMORTALWRT_URL" -b "$IMMORTALWRT_BRANCH" openwrt
+        ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+        cd openwrt
+        echo "IMMORTALWRT_HASH=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+    - name: Load custom feeds and update
+      if: inputs.build_extroot_plugins != false
+      run: |
+        [ -e feeds.conf.default ] && cp -f feeds.conf.default openwrt/feeds.conf.default
+        chmod +x "$DIY_P1_SH"
+        (cd openwrt && "$GITHUB_WORKSPACE/$DIY_P1_SH")
+        (cd openwrt && ./scripts/feeds update -a && ./scripts/feeds install -a)
+
+    - name: Configure and compile full GL-MT6000 reference plugin set
+      if: inputs.build_extroot_plugins != false
+      run: |
+        cp -f "$CONFIG_FILE" openwrt/.config
+        chmod +x "$DIY_P2_SH"
+        (cd openwrt && "$GITHUB_WORKSPACE/$DIY_P2_SH")
+        cd openwrt
+        make defconfig
+        make download -j"$(nproc)"
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+        echo "Compiling packages with $(nproc) threads..."
+        make tools/install -j"$(nproc)"
+        make toolchain/install -j"$(nproc)"
+        make target/compile -j"$(nproc)" || make target/compile -j1 V=s
+        make package/compile -j"$(nproc)" || make package/compile -j1 V=s
+        make package/index
+
+    - name: Bundle Extroot offline plugins tarball
+      if: inputs.build_extroot_plugins != false
+      run: |
+        chmod +x scripts/build_extroot_bundle.sh scripts/install-extroot-plugins.sh
+        ./scripts/build_extroot_bundle.sh openwrt/bin/packages "out/SR7410-EXTROOT-PLUGINS-${UPSTREAM_TAG}.tar.gz"
+        cp -f scripts/install-extroot-plugins.sh out/
+
+    - name: Generate SHA256SUMS and release notes
+      id: notes
+      run: |
+        cd out
+        sha256sum * > SHA256SUMS.txt
+        RELEASE_TAG="sr7410-${UPSTREAM_TAG}-$(date +'%Y.%m.%d-%H%M')"
+        echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+        cat > "$GITHUB_WORKSPACE/release.txt" <<EOF
+        ## 中兴 SR7410 ImmortalWrt 25.12.1 定制构建
+
+        | 项目 | 内容 |
+        | --- | --- |
+        | 上游底包 | [\`${UPSTREAM_REPO}\` @ \`${UPSTREAM_TAG}\`](https://github.com/${UPSTREAM_REPO}/releases/tag/${UPSTREAM_TAG}) |
+        | 参考插件源 | [\`slippersheepig/GL-MT6000-immortalwrt\`](https://github.com/slippersheepig/GL-MT6000-immortalwrt) |
+        | 插件源码 | \`immortalwrt/immortalwrt@${IMMORTALWRT_BRANCH}\` (\`${IMMORTALWRT_HASH:-skipped}\`) |
+        | 构建时间 | $(date +"%Y-%m-%d %H:%M:%S %Z") |
+        | 默认地址 / 账号 | \`http://192.168.5.1\` / \`root\` / \`Sr7410#Owrt2026\` |
+
+        ### 使用提醒
+        - **6B3 刷 \`SR7410-WEB-6B3-*.bin\`，7B4 刷 \`SR7410-WEB-7B4-*.bin\`，严禁跨版本错刷！**
+        - 首次刷完等待 2~3 分钟后建议冷断电 5 秒重启一次，确保双频 Wi-Fi 7 正常激活。
+        - 完整插件包（含 Docker / AdGuardHome / HomeProxy / DiskMan / ZeroTier 等）请先在后台启用 **USB 3.0 Extroot** 后解压运行 \`install-extroot-plugins.sh\`。
+        EOF
+
+    - name: Upload workflow artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: SR7410_ImmortalWrt_${{ env.UPSTREAM_TAG }}
+        path: out/*
+
+    - name: Publish GitHub Release
+      if: inputs.upload_release != false
+      uses: softprops/action-gh-release@v2
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.notes.outputs.release_tag }}
+        body_path: release.txt
+        files: out/*
+
+    - name: Cleanup old workflow runs
+      if: always()
+      uses: Mattraks/delete-workflow-runs@v2
+      with:
+        retain_days: 0
+        keep_minimum_runs: 3
+
+    - name: Cleanup old releases
+      if: inputs.upload_release != false && always()
+      uses: dev-drprasad/delete-older-releases@v0.3.4
+      with:
+        keep_latest: 3
+        delete_tags: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
