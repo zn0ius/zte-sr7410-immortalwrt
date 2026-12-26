@@ -33,7 +33,7 @@ PROFILES = {
     "7B4": {
         "prefix_crc32": 0xA8C44231,
         "kernel_len": 0x560000,   # 5,636,096 B
-        "root_max": 0x3540000,    # Safe shared cap matching upstream package_stable_firmware.py
+        "root_max": 0x3840000,    # 58,982,400 B (56.25 MiB 7B4 B-root partition size)
     },
 }
 
